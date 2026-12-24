@@ -88,6 +88,18 @@ at `docs/ITERATION_X.md` containing:
 - Known limitations
 - A suggested one-line commit message (the owner commits it themselves — see Git, above)
 
+**An iteration is not complete, and the next iteration must not start, until its report exists in
+`docs/` and all four green-gate commands (below) pass.** Writing the report is part of finishing
+the iteration, not optional follow-up paperwork — do it in the same pass as the code it describes,
+before touching anything scoped to the next iteration. If an iteration's outstanding work is
+finished later (not in the same pass that first closed most of it), update that iteration's own
+`docs/ITERATION_X.md` to say so rather than leaving it stale, and only ever describe an iteration
+as "done"/"complete" in `docs/DEVELOPMENT_PLAN.md` or elsewhere once that iteration's own report
+already exists and says the same thing — never reference a report ahead of writing it. (This rule
+exists because `docs/DEVELOPMENT_PLAN.md` and `docs/ITERATION_0.md` once both referenced
+`docs/ITERATION_1B.md` as already written when it did not yet exist; see `docs/ITERATION_1B.md`'s
+own note on this.)
+
 ## Money, domain logic, and state
 
 - **All money is integer XAF.** Never use floating point for money, anywhere, for any reason.
@@ -155,3 +167,10 @@ number into user-facing text.
   inline breaks `useSyncExternalStore`'s snapshot caching. Select the raw array, then `useMemo`
   the derived result. (Applies to `/demo`'s store; the real platform does not use Zustand for
   server data — see `docs/DEVELOPMENT_PLAN.md`.)
+- **Prisma 7, pinned deliberately** (the owner chose this over the newly-released Prisma 8's
+  cloud-platform-first CLI — see `docs/ITERATION_2.md`). Two things that differ from older
+  Prisma habits: the datasource `url` no longer lives in `schema.prisma` — the CLI reads it from
+  `prisma.config.ts`, and the runtime `PrismaClient` in `src/server/db.ts` takes a driver adapter
+  (`@prisma/adapter-pg`) instead of a bare connection string. The Prisma CLI is a separate
+  process from `next dev`/`next build` and does not load `.env.local` on its own —
+  `prisma.config.ts` loads it explicitly via `process.loadEnvFile`.

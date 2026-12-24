@@ -1,0 +1,1007 @@
+// ProAid Cameroon — Prisma schema, mirroring the SRS §8.1 Main Entities list.
+//
+// Scope (Iteration 2, docs/DEVELOPMENT_PLAN.md): every Release 1 entity from §8.1. Release 2-4
+// entities (Course/Module/Enrolment/Certificate (R3); CorporateAccount/Subscription (R4);
+// AdCampaign/AdEvent (R4)) are intentionally NOT modeled here — see docs/ITERATION_2.md's Known
+// limitations for why, per CLAUDE.md's scope-discipline rule. ServiceCategory is the one
+// deliberate exception: modeled flexibly enough from the start to carry R4 home-service
+// categories later without a migration (FR-HOME-01), even though home services aren't built yet.
+//
+// Conventions:
+// - Every money field is an Int, whole XAF, never a Float/Decimal (CLAUDE.md).
+// - Every status enum's values are spelled identically to the matching src/domain state machine
+//   (offerContract.ts, paymentPeriod.ts, providerVerification.ts, dispute.ts, loyalty.ts) so a
+//   database row's status can be passed straight into those pure functions with no translation.
+// - Timestamps are UTC DateTime columns (§8.2); display formatting to Africa/Douala time happens
+//   in lib/format.ts, never here.
+// - cuid() ids throughout.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Prisma 7: the connection URL no longer lives here — see prisma.config.ts (CLI/migrations)
+// and src/server/db.ts (the runtime PrismaClient, constructed with a driver adapter).
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Accounts (FR-AUTH, FR-PROF)
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  EMPLOYER
+  PROVIDER
+  SUPER_ADMIN
+  OPERATIONS_VETTING_OFFICER
+  SUPPORT_AGENT
+  FINANCE_OFFICER
+  CONTENT_MANAGER
+}
+
+enum AppLocale {
+  EN
+  FR
+}
+
+enum UserStatus {
+  ACTIVE
+  PROFILE_INCOMPLETE
+  SUSPENDED
+  DELETED
+}
+
+/// A city/town ProAid operates in. Deliberately a table, not an enum (NFR 6.8: adding Yaoundé or
+/// Buea must be configuration, not code).
+model City {
+  id       String  @id @default(cuid())
+  nameEn   String
+  nameFr   String
+  isActive Boolean @default(true)
+
+  offices          Office[]
+  employerProfiles EmployerProfile[]
+  providerProfiles ProviderProfile[]
+  jobRequests      JobRequest[]
+
+  @@unique([nameEn])
+}
+
+/// A physical ProAid office (FR-AUTH-05, FR-KYC-02): Douala and Bamenda in Release 1.
+model Office {
+  id        String   @id @default(cuid())
+  cityId    String
+  city      City     @relation(fields: [cityId], references: [id])
+  address   String
+  createdAt DateTime @default(now())
+
+  staffUsers     User[]
+  interviewSlots InterviewSlot[]
+  assistedUsers  User[]          @relation("AssistedRegistrationOffice")
+}
+
+model User {
+  id                 String     @id @default(cuid())
+  phone              String     @unique
+  email              String?    @unique
+  passwordHash       String
+  role               UserRole
+  status             UserStatus @default(ACTIVE)
+  preferredLanguage  AppLocale  @default(EN)
+  twoFactorEnabled   Boolean    @default(false)
+  termsAcceptedAt    DateTime?
+  termsVersion       String?
+  privacyAcceptedAt  DateTime?
+  privacyVersion     String?
+  /// FR-AUTH-05: set when staff created this account on the user's behalf at an office.
+  assistedByStaffId  String?
+  assistedByStaff    User?      @relation("AssistedRegistration", fields: [assistedByStaffId], references: [id])
+  assistedAtOfficeId String?
+  assistedAtOffice   Office?    @relation("AssistedRegistrationOffice", fields: [assistedAtOfficeId], references: [id])
+  /// Set only for staff accounts (FR-ADM-01): which office they're based at, if any.
+  staffOfficeId      String?
+  staffOffice        Office?    @relation(fields: [staffOfficeId], references: [id])
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  employerProfile       EmployerProfile?
+  providerProfile       ProviderProfile?
+  assistedAccounts      User[]               @relation("AssistedRegistration")
+  sentMessages          Message[]
+  reportsFiled          Report[]             @relation("ReportsFiled")
+  reportsAgainst        Report[]             @relation("ReportsAgainst")
+  contractSignatures    Signature[]
+  amendmentsCreated     Amendment[]
+  replacementsRequested ReplacementRequest[]
+  disputesRaised        Dispute[]
+  disputeEvents         DisputeEvent[]
+  reviewsWritten        Review[]             @relation("ReviewsWritten")
+  reviewsReceived       Review[]             @relation("ReviewsReceived")
+  employerRatingsGiven  EmployerRating[]
+  notifications         Notification[]
+  auditLogEntries       AuditLog[]           @relation("AuditActor")
+  referralsSent         ReferralCredit[]     @relation("ReferralsSent")
+  referralsReceived     ReferralCredit[]     @relation("ReferralsReceived")
+  vettingChecksDecided  VettingCheck[]
+  documentViews         DocumentView[]
+  feeConfigsApproved    FeeConfig[]
+  appConfigsUpdated     AppConfig[]
+
+  @@index([role])
+}
+
+/// FR-PROF-04.
+model EmployerProfile {
+  id             String  @id @default(cuid())
+  userId         String  @unique
+  user           User    @relation(fields: [userId], references: [id])
+  fullName       String
+  cityId         String
+  city           City    @relation(fields: [cityId], references: [id])
+  neighbourhood  String?
+  householdNotes String?
+  payoutNumber   String?
+  referralCode   String  @unique
+
+  jobRequests   JobRequest[]
+  contracts     Contract[]
+  loyaltyMonths LoyaltyMonth[]
+  shortlist     Shortlist[]
+}
+
+/// FR-PROF-01/02/03; verification/availability status FSMs live in src/domain (providerVerification.ts).
+model ProviderProfile {
+  id                 String    @id @default(cuid())
+  userId             String    @unique
+  user               User      @relation(fields: [userId], references: [id])
+  fullName           String
+  photoUrl           String?
+  bioEn              String?
+  bioFr              String?
+  cityId             String
+  city               City      @relation(fields: [cityId], references: [id])
+  neighbourhood      String?
+  willingOtherCities Boolean   @default(false)
+  skillsTags         String[]
+  yearsExperience    Int       @default(0)
+  languages          String[]
+  workTypes          String[]
+  expectedWageMin    Int?
+  expectedWageMax    Int?
+  availableFromDate  DateTime?
+  usualDaysHours     String?
+  payoutNumber       String?
+  payoutNumberName   String?
+  verificationStatus String    @default("PROFILE_INCOMPLETE")
+  availability       String    @default("UNAVAILABLE")
+  ratingAverage      Float     @default(0)
+  ratingCount        Int       @default(0)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  categories      ProviderServiceCategory[]
+  jobAlertPrefs   JobAlertPreference[]
+  vettingCases    VettingCase[]
+  documents       Document[]
+  interests       Interest[]
+  contracts       Contract[]
+  reviewsReceived Review[]                  @relation("ProviderReviewsReceived")
+  shortlistedBy   Shortlist[]
+
+  @@index([verificationStatus])
+  @@index([availability])
+}
+
+// ---------------------------------------------------------------------------
+// Service categories (FR-HOME-01 forward-compatibility note)
+// ---------------------------------------------------------------------------
+
+enum ServiceGroup {
+  CARE
+  HOME_SERVICE
+}
+
+enum PricingClass {
+  LONG_ALLOWED
+  SHORT_ONLY
+}
+
+model ServiceCategory {
+  id                    String       @id @default(cuid())
+  nameEn                String
+  nameFr                String
+  group                 ServiceGroup
+  pricingClass          PricingClass
+  /// Free-form list of required vetting check keys for this category (FR-KYC-03's
+  /// "skills confirmed for each category"); kept as a string list rather than a rigid relation
+  /// so a new category (including a future R4 home-service one) never needs a migration.
+  requiredVettingChecks String[]
+  isActive              Boolean      @default(true)
+
+  providers   ProviderServiceCategory[]
+  jobRequests JobRequest[]
+  contracts   Contract[]
+}
+
+model ProviderServiceCategory {
+  providerProfileId String
+  providerProfile   ProviderProfile @relation(fields: [providerProfileId], references: [id], onDelete: Cascade)
+  serviceCategoryId String
+  serviceCategory   ServiceCategory @relation(fields: [serviceCategoryId], references: [id])
+  isPrimary         Boolean         @default(false)
+
+  @@id([providerProfileId, serviceCategoryId])
+}
+
+model JobAlertPreference {
+  id                String          @id @default(cuid())
+  providerProfileId String
+  providerProfile   ProviderProfile @relation(fields: [providerProfileId], references: [id], onDelete: Cascade)
+  categoryId        String?
+  city              String?
+  channel           String          @default("IN_APP")
+}
+
+// ---------------------------------------------------------------------------
+// Vetting and verification (FR-KYC)
+// ---------------------------------------------------------------------------
+
+enum DocumentType {
+  NATIONAL_ID
+  PASSPORT
+  CRIMINAL_RECORD
+  MEDICAL_CERTIFICATE
+  QUALIFICATION
+}
+
+enum VettingCheckType {
+  IDENTITY
+  CRIMINAL_RECORD
+  REFEREE_1
+  REFEREE_2
+  MEDICAL_FITNESS
+  SKILLS
+  QUALIFICATIONS
+}
+
+enum VettingCheckResult {
+  PASS
+  FAIL
+  NOT_APPLICABLE
+}
+
+enum VettingDecision {
+  APPROVE
+  REJECT
+  REQUEST_MORE_INFO
+}
+
+/// One submission cycle through §7.1's state machine — a provider may have several over time
+/// (rejection followed by resubmission, per providerVerification.ts's RESUBMIT transition).
+model VettingCase {
+  id                String           @id @default(cuid())
+  providerProfileId String
+  providerProfile   ProviderProfile  @relation(fields: [providerProfileId], references: [id], onDelete: Cascade)
+  submittedAt       DateTime         @default(now())
+  decision          VettingDecision?
+  decisionReason    String?
+  decidedAt         DateTime?
+
+  checks     VettingCheck[]
+  referees   Referee[]
+  interviews Interview[]
+
+  @@index([providerProfileId])
+}
+
+model VettingCheck {
+  id            String             @id @default(cuid())
+  vettingCaseId String
+  vettingCase   VettingCase        @relation(fields: [vettingCaseId], references: [id], onDelete: Cascade)
+  checkType     VettingCheckType
+  result        VettingCheckResult
+  notes         String?
+  officerId     String
+  officer       User               @relation(fields: [officerId], references: [id])
+  officeId      String?
+  decidedAt     DateTime           @default(now())
+}
+
+model Document {
+  id                String          @id @default(cuid())
+  providerProfileId String
+  providerProfile   ProviderProfile @relation(fields: [providerProfileId], references: [id], onDelete: Cascade)
+  vettingCaseId     String?
+  type              DocumentType
+  /// Object storage key; the file itself is only ever reached through a short-lived signed URL.
+  storageKey        String
+  issuedAt          DateTime?
+  expiresAt         DateTime?
+  uploadedAt        DateTime        @default(now())
+
+  views DocumentView[]
+}
+
+/// FR-KYC-07: every view of a vetting document is logged, separately from the general AuditLog
+/// so "who viewed this specific document, when" is a simple indexed query.
+model DocumentView {
+  id         String   @id @default(cuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  viewerId   String
+  viewer     User     @relation(fields: [viewerId], references: [id])
+  viewedAt   DateTime @default(now())
+
+  @@index([documentId])
+}
+
+model Referee {
+  id            String              @id @default(cuid())
+  vettingCaseId String
+  vettingCase   VettingCase         @relation(fields: [vettingCaseId], references: [id], onDelete: Cascade)
+  name          String
+  phone         String
+  relationship  String
+  yearsKnown    Int
+  outcome       VettingCheckResult?
+  confirmedAt   DateTime?
+}
+
+model InterviewSlot {
+  id       String   @id @default(cuid())
+  officeId String
+  office   Office   @relation(fields: [officeId], references: [id])
+  startAt  DateTime
+  endAt    DateTime
+  isBooked Boolean  @default(false)
+
+  interview Interview?
+
+  @@index([officeId, startAt])
+}
+
+enum InterviewStatus {
+  SCHEDULED
+  HELD
+  NO_SHOW
+  RESCHEDULED
+  CANCELLED
+}
+
+model Interview {
+  id                String          @id @default(cuid())
+  vettingCaseId     String
+  vettingCase       VettingCase     @relation(fields: [vettingCaseId], references: [id], onDelete: Cascade)
+  slotId            String          @unique
+  slot              InterviewSlot   @relation(fields: [slotId], references: [id])
+  status            InterviewStatus @default(SCHEDULED)
+  reminderSentAt    DateTime?
+  heldAt            DateTime?
+  rescheduledFromId String?         @unique
+  rescheduledFrom   Interview?      @relation("InterviewReschedule", fields: [rescheduledFromId], references: [id])
+  rescheduledTo     Interview?      @relation("InterviewReschedule")
+}
+
+// ---------------------------------------------------------------------------
+// Search, shortlists and job requests (FR-SRCH)
+// ---------------------------------------------------------------------------
+
+model Shortlist {
+  employerProfileId String
+  employerProfile   EmployerProfile @relation(fields: [employerProfileId], references: [id], onDelete: Cascade)
+  providerProfileId String
+  providerProfile   ProviderProfile @relation(fields: [providerProfileId], references: [id], onDelete: Cascade)
+  createdAt         DateTime        @default(now())
+
+  @@id([employerProfileId, providerProfileId])
+}
+
+enum JobRequestStatus {
+  OPEN
+  EXPIRED
+  CLOSED
+}
+
+model JobRequest {
+  id                String           @id @default(cuid())
+  employerProfileId String
+  employerProfile   EmployerProfile  @relation(fields: [employerProfileId], references: [id], onDelete: Cascade)
+  serviceCategoryId String
+  serviceCategory   ServiceCategory  @relation(fields: [serviceCategoryId], references: [id])
+  cityId            String
+  city              City             @relation(fields: [cityId], references: [id])
+  startDate         DateTime
+  workType          String
+  wageOffered       Int
+  description       String
+  status            JobRequestStatus @default(OPEN)
+  createdAt         DateTime         @default(now())
+  /// FR-SRCH-05: requests expire after [14] days.
+  expiresAt         DateTime
+
+  interests Interest[]
+
+  @@index([status, expiresAt])
+}
+
+enum InterestStatus {
+  EXPRESSED
+  WITHDRAWN
+}
+
+model Interest {
+  id                String          @id @default(cuid())
+  jobRequestId      String
+  jobRequest        JobRequest      @relation(fields: [jobRequestId], references: [id], onDelete: Cascade)
+  providerProfileId String
+  providerProfile   ProviderProfile @relation(fields: [providerProfileId], references: [id], onDelete: Cascade)
+  status            InterestStatus  @default(EXPRESSED)
+  createdAt         DateTime        @default(now())
+
+  @@unique([jobRequestId, providerProfileId])
+}
+
+// ---------------------------------------------------------------------------
+// Messaging (FR-MSG, BR-PRIV)
+// ---------------------------------------------------------------------------
+
+model Conversation {
+  id         String    @id @default(cuid())
+  contractId String?   @unique
+  contract   Contract? @relation(fields: [contractId], references: [id])
+  createdAt  DateTime  @default(now())
+
+  messages Message[]
+  reports  Report[]
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderUserId   String
+  sender         User         @relation(fields: [senderUserId], references: [id])
+  body           String
+  /// BR-PRIV-1: whether this message's content was masked (contact details) when sent.
+  wasMasked      Boolean      @default(false)
+  sentAt         DateTime     @default(now())
+
+  @@index([conversationId, sentAt])
+}
+
+enum ReportStatus {
+  OPEN
+  REVIEWED
+  DISMISSED
+}
+
+model Report {
+  id             String        @id @default(cuid())
+  reporterUserId String
+  reporter       User          @relation("ReportsFiled", fields: [reporterUserId], references: [id])
+  reportedUserId String
+  reported       User          @relation("ReportsAgainst", fields: [reportedUserId], references: [id])
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id])
+  reason         String
+  status         ReportStatus  @default(OPEN)
+  createdAt      DateTime      @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Offers, contracts and signing (FR-OFF, FR-CON) — one Contract row spans the whole §7.2
+// lifecycle (OFFER_SENT..COMPLETED), matching src/domain/offerContract.ts's single state
+// machine; CounterOffer/ContractVersion/Amendment/Signature are its child audit trail.
+// ---------------------------------------------------------------------------
+
+enum ContractLength {
+  SHORT
+  LONG
+}
+
+enum ScheduleType {
+  MONTHLY
+  HALF_AND_HALF
+}
+
+enum SignerRole {
+  EMPLOYER
+  PROVIDER
+}
+
+model Contract {
+  id                      String          @id @default(cuid())
+  employerProfileId       String
+  employerProfile         EmployerProfile @relation(fields: [employerProfileId], references: [id])
+  providerProfileId       String
+  providerProfile         ProviderProfile @relation(fields: [providerProfileId], references: [id])
+  serviceCategoryId       String
+  serviceCategory         ServiceCategory @relation(fields: [serviceCategoryId], references: [id])
+  contractLength          ContractLength
+  scheduleType            ScheduleType?
+  wagePerMonth            Int
+  startDate               DateTime
+  /// Required for a fixed-length contract; null only when OD-13 allows an open-ended Monthly
+  /// contract.
+  endDate                 DateTime?
+  /// §7.2 status — see this file's header: spelled identically to OfferContractStatus.
+  status                  String          @default("OFFER_SENT")
+  currentOfferRound       Int             @default(0)
+  noticeGivenAt           DateTime?
+  terminationReason       String?
+  replacementOfContractId String?         @unique
+  replacementOfContract   Contract?       @relation("ContractReplacement", fields: [replacementOfContractId], references: [id])
+  replacedByContract      Contract?       @relation("ContractReplacement")
+  createdAt               DateTime        @default(now())
+  updatedAt               DateTime        @updatedAt
+
+  counterOffers                  CounterOffer[]
+  versions                       ContractVersion[]
+  amendments                     Amendment[]
+  signatures                     Signature[]
+  paymentPeriods                 PaymentPeriod[]
+  loyaltyMonths                  LoyaltyMonth[]
+  replacementRequests            ReplacementRequest[] @relation("OriginalContract")
+  replacementRequestsResultingIn ReplacementRequest[] @relation("NewContract")
+  disputes                       Dispute[]
+  reviews                        Review[]
+  conversation                   Conversation?
+
+  @@index([status])
+  @@index([employerProfileId])
+  @@index([providerProfileId])
+}
+
+model CounterOffer {
+  id          String     @id @default(cuid())
+  contractId  String
+  contract    Contract   @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  proposedBy  SignerRole
+  wage        Int
+  startDate   DateTime
+  endDate     DateTime?
+  message     String?
+  createdAt   DateTime   @default(now())
+  respondedAt DateTime?
+  accepted    Boolean?
+}
+
+model ContractVersion {
+  id              String   @id @default(cuid())
+  contractId      String
+  contract        Contract @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  versionNumber   Int
+  templateVersion String
+  termsSnapshot   Json
+  pdfHash         String?
+  createdAt       DateTime @default(now())
+
+  @@unique([contractId, versionNumber])
+}
+
+model Amendment {
+  id              String   @id @default(cuid())
+  contractId      String
+  contract        Contract @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  description     String
+  createdByUserId String
+  createdByUser   User     @relation(fields: [createdByUserId], references: [id])
+  createdAt       DateTime @default(now())
+}
+
+model Signature {
+  id             String     @id @default(cuid())
+  contractId     String
+  contract       Contract   @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  signerUserId   String
+  signerUser     User       @relation(fields: [signerUserId], references: [id])
+  role           SignerRole
+  signedAt       DateTime   @default(now())
+  /// Evidence reference for the OTP that confirmed this signature (10.1: no e-signature regime
+  /// confirmed yet, so OTP-confirmed consent with evidence is the interim approach).
+  otpEvidenceRef String?
+
+  @@unique([contractId, role])
+}
+
+// ---------------------------------------------------------------------------
+// Payments, escrow and ledger (FR-PAY, BR-PAY) — PaymentPeriod/PeriodMonth statuses are spelled
+// identically to src/domain/paymentPeriod.ts.
+// ---------------------------------------------------------------------------
+
+model PaymentPeriod {
+  id                   String   @id @default(cuid())
+  contractId           String
+  contract             Contract @relation(fields: [contractId], references: [id])
+  periodNumber         Int
+  startDate            DateTime
+  endDate              DateTime
+  fundingWindowEndDate DateTime
+  paymentDate          DateTime
+  /// §7.3 status, spelled identically to PaymentPeriodStatus.
+  status               String   @default("SCHEDULED")
+  wageTotal            Int
+  commissionTotal      Int
+  employerPaysTotal    Int
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  months             PeriodMonth[]
+  paymentIntents     PaymentIntent[]
+  payouts            Payout[]
+  refunds            Refund[]
+  disputes           Dispute[]
+  ledgerTransactions LedgerTransaction[]
+
+  @@unique([contractId, periodNumber])
+  @@index([status])
+}
+
+/// One contract-month commission line inside a period (= schedule.ts's CommissionLine, frozen at
+/// scheduling per BR-FEE-4).
+model PeriodMonth {
+  id                  String        @id @default(cuid())
+  paymentPeriodId     String
+  paymentPeriod       PaymentPeriod @relation(fields: [paymentPeriodId], references: [id], onDelete: Cascade)
+  contractMonthNumber Int
+  loyaltyMonthNumber  Int
+  loyaltyLevel        Int
+  rateBasisPoints     Int
+  wage                Int
+  commission          Int
+
+  @@unique([paymentPeriodId, contractMonthNumber])
+}
+
+enum PaymentMethod {
+  MTN_MOMO
+  ORANGE_MONEY
+}
+
+enum PaymentIntentStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+}
+
+model PaymentIntent {
+  id                  String              @id @default(cuid())
+  paymentPeriodId     String
+  paymentPeriod       PaymentPeriod       @relation(fields: [paymentPeriodId], references: [id])
+  method              PaymentMethod
+  amount              Int
+  aggregatorReference String?
+  idempotencyKey      String              @unique
+  status              PaymentIntentStatus @default(PENDING)
+  createdAt           DateTime            @default(now())
+  confirmedAt         DateTime?
+}
+
+enum PayoutStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+}
+
+model Payout {
+  id                  String        @id @default(cuid())
+  paymentPeriodId     String
+  paymentPeriod       PaymentPeriod @relation(fields: [paymentPeriodId], references: [id])
+  amount              Int
+  aggregatorReference String?
+  idempotencyKey      String        @unique
+  status              PayoutStatus  @default(PENDING)
+  retryCount          Int           @default(0)
+  createdAt           DateTime      @default(now())
+  confirmedAt         DateTime?
+}
+
+enum RefundStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+}
+
+model Refund {
+  id                  String        @id @default(cuid())
+  paymentPeriodId     String
+  paymentPeriod       PaymentPeriod @relation(fields: [paymentPeriodId], references: [id])
+  wageAmount          Int
+  commissionAmount    Int
+  reason              String
+  aggregatorReference String?
+  idempotencyKey      String        @unique
+  status              RefundStatus  @default(PENDING)
+  createdAt           DateTime      @default(now())
+  confirmedAt         DateTime?
+}
+
+enum LedgerAccountType {
+  ESCROW
+  COMMISSION_INCOME
+  PAYOUT_CLEARING
+  REFUND_CLEARING
+}
+
+model LedgerAccount {
+  id        String            @id @default(cuid())
+  type      LedgerAccountType
+  name      String            @unique
+  createdAt DateTime          @default(now())
+
+  entries LedgerEntry[]
+}
+
+model LedgerTransaction {
+  id              String         @id @default(cuid())
+  description     String
+  paymentPeriodId String?
+  paymentPeriod   PaymentPeriod? @relation(fields: [paymentPeriodId], references: [id])
+  createdAt       DateTime       @default(now())
+
+  entries LedgerEntry[]
+}
+
+enum LedgerEntryDirection {
+  DEBIT
+  CREDIT
+}
+
+model LedgerEntry {
+  id                  String               @id @default(cuid())
+  ledgerTransactionId String
+  ledgerTransaction   LedgerTransaction    @relation(fields: [ledgerTransactionId], references: [id], onDelete: Cascade)
+  ledgerAccountId     String
+  ledgerAccount       LedgerAccount        @relation(fields: [ledgerAccountId], references: [id])
+  direction           LedgerEntryDirection
+  amount              Int
+  createdAt           DateTime             @default(now())
+
+  @@index([ledgerAccountId])
+}
+
+// ---------------------------------------------------------------------------
+// Loyalty (BR-LOY) — state spelled identically to src/domain/loyalty.ts's LoyaltyMonthState.
+// ---------------------------------------------------------------------------
+
+model LoyaltyMonth {
+  id                  String          @id @default(cuid())
+  employerProfileId   String
+  employerProfile     EmployerProfile @relation(fields: [employerProfileId], references: [id])
+  contractId          String
+  contract            Contract        @relation(fields: [contractId], references: [id])
+  contractMonthNumber Int
+  loyaltyMonthNumber  Int
+  monthStartDate      DateTime
+  /// PENDING | FUNDED | REMOVED — see src/domain/loyalty.ts.
+  state               String          @default("PENDING")
+
+  @@unique([contractId, contractMonthNumber])
+  @@index([employerProfileId, state])
+}
+
+// ---------------------------------------------------------------------------
+// Replacements and disputes (BR-REP, BR-DIS) — Dispute status spelled identically to
+// src/domain/dispute.ts.
+// ---------------------------------------------------------------------------
+
+enum ReplacementRequestStatus {
+  REQUESTED
+  APPROVED
+  DECLINED
+}
+
+model ReplacementRequest {
+  id                 String                   @id @default(cuid())
+  originalContractId String
+  originalContract   Contract                 @relation("OriginalContract", fields: [originalContractId], references: [id])
+  newContractId      String?                  @unique
+  newContract        Contract?                @relation("NewContract", fields: [newContractId], references: [id])
+  requestedByUserId  String
+  requestedByUser    User                     @relation(fields: [requestedByUserId], references: [id])
+  status             ReplacementRequestStatus @default(REQUESTED)
+  declineReason      String?
+  createdAt          DateTime                 @default(now())
+  decidedAt          DateTime?
+}
+
+enum DisputeRaisedBy {
+  EMPLOYER
+  PROVIDER
+}
+
+enum DisputeOutcome {
+  FULL_RELEASE
+  PARTIAL_RELEASE_WITH_REFUND
+  FULL_REFUND
+}
+
+model Dispute {
+  id               String          @id @default(cuid())
+  contractId       String
+  contract         Contract        @relation(fields: [contractId], references: [id])
+  paymentPeriodId  String
+  paymentPeriod    PaymentPeriod   @relation(fields: [paymentPeriodId], references: [id])
+  raisedByUserId   String
+  raisedByUser     User            @relation(fields: [raisedByUserId], references: [id])
+  raisedByRole     DisputeRaisedBy
+  reason           String
+  /// §7.4 status, spelled identically to DisputeStatus.
+  status           String          @default("OPEN")
+  outcome          DisputeOutcome?
+  refundWage       Int?
+  refundCommission Int?
+  createdAt        DateTime        @default(now())
+  decidedAt        DateTime?
+
+  events DisputeEvent[]
+
+  @@index([status])
+}
+
+model DisputeEvent {
+  id          String   @id @default(cuid())
+  disputeId   String
+  dispute     Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  eventType   String
+  note        String?
+  actorUserId String?
+  actorUser   User?    @relation(fields: [actorUserId], references: [id])
+  createdAt   DateTime @default(now())
+
+  @@index([disputeId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Reviews (FR-REV)
+// ---------------------------------------------------------------------------
+
+model Review {
+  id                String           @id @default(cuid())
+  contractId        String
+  contract          Contract         @relation(fields: [contractId], references: [id])
+  reviewerUserId    String
+  reviewer          User             @relation("ReviewsWritten", fields: [reviewerUserId], references: [id])
+  revieweeUserId    String
+  reviewee          User             @relation("ReviewsReceived", fields: [revieweeUserId], references: [id])
+  providerProfileId String?
+  providerProfile   ProviderProfile? @relation("ProviderReviewsReceived", fields: [providerProfileId], references: [id])
+  rating            Int
+  comment           String?
+  createdAt         DateTime         @default(now())
+}
+
+/// Private rating of an employer by a provider (§2.3: "private ratings"), not shown publicly.
+model EmployerRating {
+  id                String   @id @default(cuid())
+  raterUserId       String
+  rater             User     @relation(fields: [raterUserId], references: [id])
+  employerProfileId String
+  rating            Int
+  comment           String?
+  createdAt         DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Notifications (FR-NOT) — doubling as the Iteration 2 notification outbox: any feature that
+// needs to notify a user writes a row here (status PENDING) instead of sending anything
+// directly; Iteration 10's jobs and Iteration 12's notification feature dispatch these rows.
+// ---------------------------------------------------------------------------
+
+enum NotificationChannel {
+  SMS
+  EMAIL
+  IN_APP
+}
+
+enum NotificationDeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+model NotificationTemplate {
+  key       String              @id
+  channel   NotificationChannel
+  bodyEn    String
+  bodyFr    String
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
+
+  notifications Notification[]
+}
+
+model Notification {
+  id                String                     @id @default(cuid())
+  recipientUserId   String
+  recipient         User                       @relation(fields: [recipientUserId], references: [id])
+  channel           NotificationChannel
+  templateKey       String
+  template          NotificationTemplate       @relation(fields: [templateKey], references: [key])
+  locale            AppLocale
+  payload           Json
+  deliveryStatus    NotificationDeliveryStatus @default(PENDING)
+  relatedEntityType String?
+  relatedEntityId   String?
+  createdAt         DateTime                   @default(now())
+  sentAt            DateTime?
+
+  @@index([deliveryStatus, createdAt])
+  @@index([recipientUserId])
+}
+
+// ---------------------------------------------------------------------------
+// Configuration (FR-ADM-05..09) — effective-dated per BR-FEE-4; FeeConfig mirrors
+// src/domain/fees.ts's FeeConfig shape field-for-field so a row can be loaded straight into it.
+// ---------------------------------------------------------------------------
+
+model FeeConfig {
+  id                      String   @id @default(cuid())
+  effectiveFrom           DateTime
+  shortJobRateBasisPoints Int
+  /// LoyaltyLevel[] — {levelNumber, fromMonth, toMonth, rateBasisPoints} — see fees.ts.
+  loyaltyLevels           Json
+  approvedByUserId        String?
+  approvedByUser          User?    @relation(fields: [approvedByUserId], references: [id])
+  createdAt               DateTime @default(now())
+
+  @@index([effectiveFrom])
+}
+
+model AppConfig {
+  key             String    @id
+  value           Json
+  effectiveFrom   DateTime?
+  updatedByUserId String?
+  updatedByUser   User?     @relation(fields: [updatedByUserId], references: [id])
+  updatedAt       DateTime  @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Referrals (FR-REF, OD-12)
+// ---------------------------------------------------------------------------
+
+enum ReferralCreditStatus {
+  PENDING
+  APPLIED
+  EXPIRED
+}
+
+model ReferralCredit {
+  id             String               @id @default(cuid())
+  referrerUserId String
+  referrer       User                 @relation("ReferralsSent", fields: [referrerUserId], references: [id])
+  refereeUserId  String
+  referee        User                 @relation("ReferralsReceived", fields: [refereeUserId], references: [id])
+  value          Int
+  status         ReferralCreditStatus @default(PENDING)
+  createdAt      DateTime             @default(now())
+  appliedAt      DateTime?
+}
+
+// ---------------------------------------------------------------------------
+// Audit log (FR-ADM-08) — append-only; nothing in the application layer may update or delete a
+// row once written (CLAUDE.md: "corrections are new entries, never mutations").
+// ---------------------------------------------------------------------------
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  VIEW
+}
+
+model AuditLog {
+  id          String      @id @default(cuid())
+  actorUserId String?
+  actorUser   User?       @relation("AuditActor", fields: [actorUserId], references: [id])
+  action      AuditAction
+  entityType  String
+  entityId    String
+  metadata    Json?
+  createdAt   DateTime    @default(now())
+
+  @@index([entityType, entityId])
+  @@index([actorUserId, createdAt])
+}

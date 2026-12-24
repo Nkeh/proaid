@@ -110,26 +110,18 @@ Each entry lists the SRS requirement IDs it is responsible for. An ID can appear
 iteration when a requirement is built incrementally (e.g. FR-ADM-08's audit log is started in
 Iteration 3 and completed in Iteration 13) — that is intentional, not duplication.
 
-### 1. Domain core
-**Done:** `src/domain`'s fee engine (BR-FEE-1..6, FR-FEE-01..04, every Appendix B worked example
-as a test case), loyalty-month counting (BR-LOY-1..7, including OD-01 — see `CLAUDE.md` for its
-resolution), payment-period scheduling for both Monthly and Half-and-Half contracts (BR-PAY-1..3),
-and two of the four SRS §7 state machines — Offer/Contract (§7.2) and Payment Period (§7.3), both
-with full transition tables and tests. NFR 6.6 holds on everything built: 100% statement/function/
-line coverage, 98.13% branch coverage (two genuinely unreachable negative-era lines in
-`schedule.ts`, documented as a known gap in `docs/ITERATION_1B.md`).
-
-**Outstanding** (carried forward, not silently dropped):
-- The Provider Verification (§7.1) and Dispute (§7.4) state machines are not yet implemented as
-  pure `src/domain` modules. `/demo`'s `Provider.status` and `Dispute` entity use the right shapes
-  but the demo's dispute resolution goes straight from Open to Resolved with one decision — a
-  deliberate demo-scope simplification, not the full Mediation/Appeal sub-state machine.
-- BR-CAN-1..4's cancellation/termination refund math is implemented inline in
-  `store/useAppStore.ts` (calling `src/domain/schedule.ts`'s `prorateFinalContractMonth`), not yet
-  extracted into its own pure, tested `src/domain` function. The Half-and-Half schedule's
-  termination path is also not covered by this proration — only a single-commission-line Monthly
-  period is.
-- **Makes no further changes to `/demo` beyond what 1B below already did.**
+### 1. Domain core — done
+`src/domain`'s fee engine (BR-FEE-1..6, FR-FEE-01..04, every Appendix B worked example as a test
+case), loyalty-month counting (BR-LOY-1..7, including OD-01 — see `CLAUDE.md` for its resolution),
+payment-period scheduling for both Monthly and Half-and-Half contracts (BR-PAY-1..3), all four SRS
+§7 state machines (Provider Verification §7.1, Offer/Contract §7.2, Payment Period §7.3, Dispute
+§7.4, each with a full transition table and tests), and BR-CAN-1..4's cancellation/termination
+refund math as its own pure, tested module (`src/domain/cancellation.ts`, generalized to settle a
+multi-month Half and Half half, not just a single-commission-line Monthly period). NFR 6.6 holds
+on everything built: 100% statement/function/line coverage, 98.71% branch coverage (two genuinely
+unreachable negative-era lines in `schedule.ts`, documented as a known gap in `docs/ITERATION_1.md`).
+**Makes no further changes to `/demo` beyond what 1B below already did.** Full details in
+`docs/ITERATION_1.md`.
 
 ### 1B. Demo alignment — done
 `/demo` now calls the Iteration 1 `src/domain` engine throughout: offers, contracts, per-period
@@ -139,12 +131,15 @@ are gone — `lib/fees.ts` and `lib/fees.test.ts` are deleted, and `lib/booking.
 adapter over `src/domain/offerContract.ts`. Full details, the SRS-ID-to-screen table, and what was
 deliberately left out of the demo are in `docs/ITERATION_1B.md`.
 
-### 2. Database and data layer
-Prisma schema mirroring the SRS §8.1 entity list; first migration. The server `Clock` service and
-the notification outbox table (Cross-cutting decisions). `ServiceCategory` is modeled flexibly
-enough from the start to carry Release 4's home-service categories later without a schema
-migration — FR-HOME-01's explicit requirement — even though home services themselves are not
-built in this iteration list.
+### 2. Database and data layer — done
+Prisma schema (`prisma/schema.prisma`) mirroring the SRS §8.1 Release 1 entity list, with the
+first migration generated at `prisma/migrations/20261224000000_init`. The server `Clock` service
+(`src/server/clock.ts`) and the `Notification`/`NotificationTemplate` models doubling as the
+notification outbox (Cross-cutting decisions). `ServiceCategory` is modeled flexibly enough from
+the start to carry Release 4's home-service categories later without a schema migration —
+FR-HOME-01's explicit requirement — even though home services themselves are not built in this
+iteration list. Release 2-4-only entities (training, corporate, advertising) are deliberately not
+modeled yet. Full details in `docs/ITERATION_2.md`.
 
 ### 3. Authentication and accounts
 FR-AUTH-01..09. NFR 6.3 (bcrypt/Argon2 password hashing, Postgres-backed rate limits, mandatory
