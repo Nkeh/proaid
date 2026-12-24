@@ -177,8 +177,162 @@ from Iteration 2:
 Upgrade Next.js 16.4.3 -> 16.5.3 to resolve a known security advisory
 ```
 
+## Follow-up fix (same iteration, later pass): Vercel build failure + two skipped deliverables
+
+Vercel's build was failing during `npm install`'s `postinstall` (`prisma generate`) with
+`PrismaConfigEnvError: Cannot resolve environment variable: DATABASE_URL`. Root cause:
+`prisma.config.ts` used the `env()` helper from `prisma/config`, which throws synchronously the
+moment the config file loads — before Prisma even knows the command is `generate`, which needs
+no database at all. Vercel's build environment has no `DATABASE_URL`/`DIRECT_URL` set until the
+owner adds them (see Vercel environment variables, below), so every build failed at
+`postinstall`, before `next build` ever ran.
+
+This pass also added the two Iteration 2 deliverables the original pass's summary above doesn't
+mention finishing: the health-check endpoint and the seed script. Both are picked up here rather
+than as a new iteration, since they were always this iteration's scope per
+`docs/DEVELOPMENT_PLAN.md` — just not finished in the first pass.
+
+1. **`prisma.config.ts`**: reads `process.env.DIRECT_URL ?? process.env.DATABASE_URL` directly
+   instead of calling `env()`. Loading the file can no longer throw; only a command that actually
+   needs the URL (`migrate dev`, `db push`, ...) fails, with Prisma's own "can't reach database" /
+   "no datasource URL" error. `DIRECT_URL` (the non-pooled connection migrations need) is now
+   preferred over `DATABASE_URL` for the CLI/migration datasource.
+2. **`src/server/db.ts`**: `PrismaClient` construction moved out of module scope into
+   `getPrismaClient()`, called lazily on first use (`createPrismaClient()` reads `DATABASE_URL`
+   only when invoked). Importing the module can no longer throw — needed because Next's build
+   loads every route module during page-data collection even for routes never called at build
+   time. Calling `getPrismaClient()` with no `DATABASE_URL` set throws a clear error naming the
+   variable. `src/server/db.test.ts` covers both the no-throw-on-import and
+   throws-on-first-query-without-the-variable behavior, plus client caching in and out of
+   production.
+3. **`GET /api/health`** (`app/api/health/route.ts`, NFR 6.7): runs `SELECT 1` through
+   `getPrismaClient()`; returns `200 {"status":"ok","database":"up"}` on success, `503
+   {"status":"error","database":"down"}` if the query fails or `DATABASE_URL` is missing — never
+   the caught error itself, so no connection string or credential can leak into the response.
+   Deliberately unversioned (not under `app/api/v1`): infrastructure, not an SRS feature endpoint.
+   Exports `export const dynamic = "force-dynamic"` so Next can't treat the GET as static and try
+   to execute/cache it once at build time. `route.test.ts` covers the 200, 503-on-query-failure
+   (asserting the response body never contains the mocked error's host/credential text), and
+   503-on-missing-`DATABASE_URL` cases.
+4. **`prisma/seed.ts`** + **`npm run db:seed`**: refuses to run when `NODE_ENV=production`.
+   Every write is an upsert or find-or-create, so it's safe to re-run against a database that
+   already has this data. Seeds: two offices (Douala, Bamenda — placeholder addresses), the five
+   SRS care categories (active), the five Release-4 home-service categories (`isActive: false` —
+   not built yet), the default fee config (`SRS_V2_FEE_CONFIG`, mirrored from `src/domain/fees.ts`
+   so it can never drift from the domain layer's own default), one staff account per `StaffRole`
+   (2FA flagged on, per FR-AUTH-08), 20 fictional providers split across both cities cycling
+   through every `ProviderVerificationStatus` (§7.1), and 5 fictional employer households. No real
+   people, addresses, or documents anywhere in the fixture data.
+5. **`.env.example`**: added `DIRECT_URL`, commented as the direct/non-pooled connection
+   migrations need (on Neon, the "unpooled" string), falling back to `DATABASE_URL` if unset.
+6. **`package.json`**: added `db:seed` script (`tsx prisma/seed.ts`) and the `tsx` dev dependency
+   it needs (`prisma/seed.ts` is plain TypeScript run directly via Node/`tsx`, outside Next's own
+   compiler). `vitest.config.ts`'s test `include` glob extended to `app/**/*.test.ts` so
+   `route.test.ts` is picked up.
+
+### Files added / changed (this pass)
+
+**Added**
+- `app/api/health/route.ts`, `app/api/health/route.test.ts`
+- `prisma/seed.ts`
+- `src/server/db.test.ts`
+
+**Changed**
+- `prisma.config.ts`, `src/server/db.ts` — see above.
+- `.env.example` — added `DIRECT_URL`.
+- `package.json`, `package-lock.json` — added `db:seed` script and `tsx` dev dependency.
+- `vitest.config.ts` — test `include` glob now also matches `app/**/*.test.ts`.
+
+### New dependencies (this pass)
+
+- `tsx` (^4.23.16, dev) — runs `prisma/seed.ts` directly as a script (`npm run db:seed`, and the
+  same binary Prisma's `migrations.seed` config entry invokes for `prisma migrate dev`/`db seed`).
+
+### New environment variables (this pass)
+
+- `DIRECT_URL` — added to `.env.example`. Direct/non-pooled Postgres connection, used only by
+  `prisma.config.ts` for `migrate`/`db` CLI commands. Falls back to `DATABASE_URL` when unset.
+
+### Reproducing the Vercel failure locally, and confirming the fix
+
+Run with both database variables explicitly unset, matching a fresh Vercel build with no
+environment variables configured yet:
+
+```
+$ env -u DATABASE_URL -u DIRECT_URL npm ci
+...
+> proaid@0.1.0 postinstall
+> prisma generate
+Loaded Prisma config from prisma.config.ts.
+Prisma schema loaded from prisma\schema.prisma.
+✔ Generated Prisma Client (v7.10.1) to .\node_modules\@prisma\client in 1.55s
+added 804 packages, and audited 805 packages in 2m
+
+$ env -u DATABASE_URL -u DIRECT_URL npm run build
+> proaid@0.1.0 build
+> next build
+▲ Next.js 16.5.3 (Turbopack)
+✓ Compiled successfully in 6.5s
+  Running TypeScript ...
+  Finished TypeScript in 22.1s ...
+✓ Generating static pages using 3 workers (10/10) in 1073ms
+Route (app)
+...
+├ ƒ /api/health
+...
+```
+
+Both commands exit 0 with neither variable set — `postinstall`'s `prisma generate` no longer
+throws, and `/api/health` builds as a dynamic (`ƒ`) route, confirming it isn't executed or cached
+at build time. All four green-gate commands also pass in this state:
+`npm run typecheck && npm run lint && npm test && npm run build` (123 tests across 12 files; lint
+is clean of errors — two pre-existing warnings come from a stale, gitignored `coverage/` output
+directory left over from an earlier `test:coverage` run, unrelated to this change, removed in
+this pass).
+
+### Exact Vercel environment variables to set
+
+Set these in the Vercel project's **Settings → Environment Variables**. Point both at a database
+provisioned for that environment specifically — never reuse a Production database's URL for
+Preview, and never point either at the placeholder in `.env.example`.
+
+| Variable | Environment | Value |
+|---|---|---|
+| `DATABASE_URL` | Preview | Preview database's **pooled** connection string (Neon: the one whose hostname contains `-pooler`) |
+| `DIRECT_URL` | Preview | Preview database's **direct/unpooled** connection string |
+| `DATABASE_URL` | Production | Production database's **pooled** connection string |
+| `DIRECT_URL` | Production | Production database's **direct/unpooled** connection string |
+
+Development may be left unset in Vercel — local dev reads `.env.local` instead (not read by
+Vercel builds at all). With neither variable set in an environment, that environment's build
+still succeeds (confirmed above) and `/api/health` serves `503 {"status":"error","database":
+"down"}` at request time until the variables are added, rather than failing the build.
+
+### Exact command to apply migrations yourself (not run by this pass — CLAUDE.md's git/database rule)
+
+Against a database you've provisioned for Preview or Production (e.g. a Neon project), with that
+database's **direct/unpooled** URL in `DIRECT_URL` (and `DATABASE_URL` set too, since
+`prisma.config.ts` falls back to it):
+
+```
+DIRECT_URL="<the direct connection string>" npx prisma migrate deploy
+```
+
+`migrate deploy` (not `migrate dev`) is the right command here: it applies pending migrations
+in order with no prompts and no shadow database, which is what's safe to run against a database
+other than your own local one. For your own local development database, `npm run db:migrate`
+(`prisma migrate dev`) is still the right command — it also lets Prisma generate a *new*
+migration if you've since changed `prisma/schema.prisma`, which `migrate deploy` deliberately will
+not do.
+
+After migrating, `npm run db:seed` (refuses on `NODE_ENV=production`) seeds the fixture data
+described above — intended for local/Preview databases, not Production.
+
 ## Suggested commit message
 
 ```
 Iteration 2: Prisma schema, first migration, Clock service, notification outbox
+
+Follow-up: fix Vercel postinstall build failure (PrismaConfigEnvError), add
+GET /api/health and prisma/seed.ts
 ```
